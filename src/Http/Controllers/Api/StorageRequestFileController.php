@@ -11,6 +11,7 @@ use Biigle\Modules\UserStorage\StorageRequestFile;
 use Biigle\Modules\UserStorage\User;
 use DB;
 use Exception;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use League\Flysystem\UnableToReadFile;
@@ -22,11 +23,11 @@ use Storage;
 class StorageRequestFileController extends Controller
 {
     /**
-     * Times to retry uploading a new file to storage.
+     * Times to attempt storing a new file.
      *
      * @var int
      */
-    const RETRY_UPLOAD = 2;
+    const STORE_ATTEMPTS = 2;
 
     /**
      * Store a file for a new storage request.
@@ -51,75 +52,93 @@ class StorageRequestFileController extends Controller
      */
     public function store(StoreStorageRequestFile $request)
     {
-        return DB::transaction(function () use ($request) {
-            $sr = $request->storageRequest;
-
-            $file = $request->file('file');
-            $disk = config('user_storage.pending_disk');
-            $filePath = $request->getFilePath();
-            $fileModel = $request->storageRequestFile;
-
-            if($request->chunkOrFileExists) {
-                // Use retry counts to determine if a delete request still should be executed.
-                // A delete request can be outdated if in the mean time a save request was sent
-                // for the same file. Then the retry count is changed.
-                $fileModel->retry_count += 1;
-                $fileModel->save();
-                return $fileModel;
-            }
-
-            if ($request->isChunked()) {
-                $chunkIndex = (int) $request->input('chunk_index');
-
-                if ($fileModel) {
-                    $fileModel->update([
-                        'size' => $fileModel->size + $file->getSize(),
-                        'received_chunks' => array_merge($fileModel->received_chunks, [$chunkIndex]),
-                    ]);
-                } elseif ($chunkIndex === 0) {
-                    $fileModel = $sr->files()->create([
-                        'path' => $filePath,
-                        'size' => $file->getSize(),
-                        'received_chunks' => [0],
-                        'total_chunks' => $request->input('chunk_total'),
-                        'retry_count' => 1,
-                    ]);
-                } else {
-                    // This should never be allowed by the validation.
-                    throw new Exception('The first chunk must be uploaded first.');
+        // Retry the whole transaction a few times:
+        // - We observed storage backends that threw random errors which did not
+        //   happen again after a retry.
+        // - A unique constraint violation means that a concurrent request for the
+        //   same file (e.g. a client retry after a proxy timeout) committed first.
+        //   The next attempt finds the stored file and only increments the retry
+        //   count.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                return DB::transaction(fn () => $this->storeFile($request));
+            } catch (UniqueConstraintViolationException | UnableToWriteFile $e) {
+                if ($attempt >= self::STORE_ATTEMPTS) {
+                    throw $e;
                 }
+            }
+        }
+    }
 
-                $filePath .= '.'.$chunkIndex;
-            } else {
+    /**
+     * Store a file for a new storage request. Must be called inside a transaction.
+     *
+     * @param StoreStorageRequestFile $request
+     *
+     * @return StorageRequestFile
+     */
+    protected function storeFile(StoreStorageRequestFile $request)
+    {
+        $sr = $request->storageRequest;
+
+        $file = $request->file('file');
+        $disk = config('user_storage.pending_disk');
+        $filePath = $request->getFilePath();
+
+        // Lock the file model until the transaction is committed so concurrent
+        // requests for the same file (e.g. client retries after a proxy timeout)
+        // are processed sequentially. Otherwise they could add the same chunk
+        // twice or overwrite each other's received chunks.
+        $fileModel = $request->getStorageRequestFile(lock: true);
+
+        if ($request->chunkOrFileExists($fileModel)) {
+            // Use retry counts to determine if a delete request still should be executed.
+            // A delete request can be outdated if in the mean time a save request was
+            // sent for the same file. Then the retry count is changed.
+            $fileModel->increment('retry_count');
+
+            return $fileModel;
+        }
+
+        if ($request->isChunked()) {
+            $chunkIndex = (int) $request->input('chunk_index');
+
+            if ($fileModel) {
+                $fileModel->update([
+                    'size' => $fileModel->size + $file->getSize(),
+                    'received_chunks' => array_merge($fileModel->received_chunks, [$chunkIndex]),
+                ]);
+            } elseif ($chunkIndex === 0) {
                 $fileModel = $sr->files()->create([
                     'path' => $filePath,
                     'size' => $file->getSize(),
+                    'received_chunks' => [0],
+                    'total_chunks' => $request->input('chunk_total'),
+                    'retry_count' => 1,
                 ]);
+            } else {
+                // This should never be allowed by the validation.
+                throw new Exception('The first chunk must be uploaded first.');
             }
 
-            // Retry the upload a few times, as we observed storage backends that threw
-            // random errors which did not happen again after a retry.
-            for ($i = 0; $i < self::RETRY_UPLOAD; $i++) {
-                try {
-                    $success = $file->storeAs($sr->getPendingPath(), $filePath, [
-                        'disk' => $disk,
-                        'contentType' => $file->getMimeType(),
-                    ]);
-                } catch (UnableToWriteFile $e) {
-                    $success = false;
-                }
+            $filePath .= '.'.$chunkIndex;
+        } else {
+            $fileModel = $sr->files()->create([
+                'path' => $filePath,
+                'size' => $file->getSize(),
+            ]);
+        }
 
-                if ($success !== false) {
-                    break;
-                }
-            }
+        $success = $file->storeAs($sr->getPendingPath(), $filePath, [
+            'disk' => $disk,
+            'contentType' => $file->getMimeType(),
+        ]);
 
-            if ($success === false) {
-                throw new Exception("Unable to save file.");
-            }
+        if ($success === false) {
+            throw UnableToWriteFile::atLocation($filePath);
+        }
 
-            return $fileModel;
-        });
+        return $fileModel;
     }
 
     /**

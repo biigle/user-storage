@@ -22,15 +22,6 @@ class StoreStorageRequestFile extends FormRequest
     public $storageRequest;
 
     /**
-     * The file that belongs to a chunked upload (if any).
-     *
-     * @var StorageRequestFile
-     */
-    public $storageRequestFile;
-
-    public $chunkOrFileExists;
-
-    /**
      * Determine if the user is authorized to make this request.
      *
      * @return bool
@@ -134,20 +125,15 @@ class StoreStorageRequestFile extends FormRequest
             }
 
             $path = $this->getFilePath();
-            $this->storageRequestFile = $this->storageRequest->files()
-                    ->where('path', $path)
-                    ->first();
+            $storageRequestFile = $this->getStorageRequestFile();
 
-            $this->chunkOrFileExists = $this->storageRequestFile && (($this->isChunked() && in_array($this->input('chunk_index'), $this->storageRequestFile->received_chunks))
-                || !$this->isChunked());
-
-            if($this->chunkOrFileExists && !$this->input('retry')) {
+            if ($this->chunkOrFileExists($storageRequestFile) && !$this->input('retry')) {
                 $validator->errors()->add('uploaded_file', 'The file was already uploaded but the retry option is not enabled.');
             }
 
             if ($this->isChunked()) {
-                if ($this->storageRequestFile) {
-                    $combinedSize = $this->storageRequestFile->size + $file->getSize();
+                if ($storageRequestFile) {
+                    $combinedSize = $storageRequestFile->size + $file->getSize();
                     if ($combinedSize > $maxFileSize) {
                         $validator->errors()->add('file', "The file size exceeds the maximum allowed file size of {$maxFileSize} bytes.");
                         $shouldDeletePreviousChunks = true;
@@ -156,10 +142,10 @@ class StoreStorageRequestFile extends FormRequest
                     // Delete chunks of an uploaded file if size validation of a single
                     // chunk failed.
                     if ($shouldDeletePreviousChunks) {
-                        DeleteStorageRequestFile::dispatch($this->storageRequestFile);
+                        DeleteStorageRequestFile::dispatch($storageRequestFile);
                     }
 
-                    if ($this->storageRequestFile->total_chunks !== (int) $this->input('chunk_total')) {
+                    if ($storageRequestFile->total_chunks !== (int) $this->input('chunk_total')) {
                         $validator->errors()->add('chunk_total', 'The specified number of chunks does not match the previously specified number for this file.');
                     }
 
@@ -209,6 +195,45 @@ class StoreStorageRequestFile extends FormRequest
         }
 
         return $filename;
+    }
+
+    /**
+     * Fetch the existing file model for the uploaded file (if any).
+     *
+     * @param bool $lock Lock the model for update until the current transaction is
+     * committed.
+     *
+     * @return StorageRequestFile|null
+     */
+    public function getStorageRequestFile(bool $lock = false)
+    {
+        $query = $this->storageRequest->files()->where('path', $this->getFilePath());
+
+        if ($lock) {
+            $query->lockForUpdate();
+        }
+
+        return $query->first();
+    }
+
+    /**
+     * Determine if the uploaded file (or chunk) was already stored.
+     *
+     * @param StorageRequestFile|null $file Existing file model for the uploaded file.
+     *
+     * @return bool
+     */
+    public function chunkOrFileExists(?StorageRequestFile $file)
+    {
+        if (!$file) {
+            return false;
+        }
+
+        if (!$this->isChunked()) {
+            return true;
+        }
+
+        return in_array((int) $this->input('chunk_index'), $file->received_chunks, true);
     }
 
     /**

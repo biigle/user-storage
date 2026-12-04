@@ -8,7 +8,6 @@ use Biigle\Modules\UserStorage\StorageRequest;
 use Biigle\Modules\UserStorage\StorageRequestFile;
 use Biigle\Modules\UserStorage\User;
 use Cache;
-use Exception;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Bus;
 use League\Flysystem\UnableToWriteFile;
@@ -745,7 +744,7 @@ class StorageRequestFileControllerTest extends ApiTestCase
             ->andThrow(UnableToWriteFile::class);
 
         $this->be($request->user);
-        $this->expectException(Exception::class);
+        $this->expectException(UnableToWriteFile::class);
         $this->withoutExceptionHandling()
             ->postJson("/api/v1/storage-requests/{$id}/files", ['file' => $file]);
     }
