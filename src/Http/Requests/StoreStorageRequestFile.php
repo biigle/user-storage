@@ -124,7 +124,6 @@ class StoreStorageRequestFile extends FormRequest
                 $shouldDeletePreviousChunks = true;
             }
 
-            $path = $this->getFilePath();
             $storageRequestFile = $this->getStorageRequestFile();
 
             if ($this->chunkOrFileExists($storageRequestFile) && !$this->input('retry')) {
@@ -159,13 +158,13 @@ class StoreStorageRequestFile extends FormRequest
                 return;
             }
 
-            if (strlen($path) > 512) {
+            if (strlen($filePath) > 512) {
                 $validator->errors()->add('file', 'The filename and prefix combined must not exceed 512 characters.');
             }
             $existsInOtherRequest = StorageRequestFile::join('storage_requests', 'storage_requests.id', '=', 'storage_request_files.storage_request_id')
                 ->where('storage_requests.id', '!=', $this->storageRequest->id)
                 ->where('storage_requests.user_id', $this->storageRequest->user_id)
-                ->where('storage_request_files.path', $path)
+                ->where('storage_request_files.path', $filePath)
                 ->exists();
 
             // Deny file uploads that would create a request for the same user 

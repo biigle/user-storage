@@ -749,6 +749,45 @@ class StorageRequestFileControllerTest extends ApiTestCase
             ->postJson("/api/v1/storage-requests/{$id}/files", ['file' => $file]);
     }
 
+    public function testStoreRetryOnFailureSuccess()
+    {
+        $request = StorageRequest::factory()->create();
+        $id = $request->id;
+
+        $file = new UploadedFile(__DIR__."/../../../files/test.jpg", 'test.jpg', 'image/jpeg', null, true);
+        $file = Mockery::mock($file);
+        $file->shouldReceive('storeAs')
+            ->once()
+            ->andThrow(UnableToWriteFile::class);
+        $file->shouldReceive('storeAs')
+            ->once()
+            ->andReturn("request-{$id}/test.jpg");
+
+        $this->be($request->user);
+        $this->postJson("/api/v1/storage-requests/{$id}/files", ['file' => $file])
+            ->assertStatus(201);
+
+        // The file model created in the failed first attempt must be rolled back.
+        $this->assertSame(1, $request->files()->count());
+    }
+
+    public function testStoreRetryOnFalseReturn()
+    {
+        $request = StorageRequest::factory()->create();
+        $id = $request->id;
+
+        $file = new UploadedFile(__DIR__."/../../../files/test.jpg", 'test.jpg', 'image/jpeg', null, true);
+        $file = Mockery::mock($file);
+        $file->shouldReceive('storeAs')
+            ->times(2)
+            ->andReturn(false);
+
+        $this->be($request->user);
+        $this->expectException(UnableToWriteFile::class);
+        $this->withoutExceptionHandling()
+            ->postJson("/api/v1/storage-requests/{$id}/files", ['file' => $file]);
+    }
+
     public function testShow() {
         $request = StorageRequest::factory()->create();
         $file = StorageRequestFile::factory()->create([
