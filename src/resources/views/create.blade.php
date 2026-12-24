@@ -196,6 +196,10 @@
             Files or directories with names consisting only of invalid characters are omitted.
         </p>
 
+        <p v-cloak v-if="omitsDuplicateNames" class="text-warning">
+            Some files were omitted because they would get the same name as another file after invalid characters were removed or replaced.
+        </p>
+
         <file-browser
             v-bind:root-directory="rootDirectory"
             v-bind:editable="editable"
