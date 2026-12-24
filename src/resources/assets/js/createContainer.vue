@@ -12,6 +12,13 @@ import {sizeForHumans} from './utils.js';
 // Number of times a file upload is retried.
 const RETRY_UPLOAD = 3;
 
+// Maximum number of files that are uploaded concurrently.
+const MAX_CONCURRENT_UPLOADS = 5;
+
+// Maximum combined size (in bytes) of files that are uploaded concurrently. A larger file
+// is uploaded on its own.
+const MAX_CONCURRENT_UPLOAD_SIZE = 5E+7;
+
 export default {
     mixins: [LoaderMixin],
     components: {
@@ -19,11 +26,10 @@ export default {
     },
     data() {
         return {
-            currentUploadedSize: 0,
+            activeUploads: [],
             files: [],
             finished: false,
             finishedUploadedSize: 0,
-            finishedChunksSize: 0,
             loadedUnfinishedRequest: false,
             maxSize: -1,
             rootDirectory: {
@@ -44,7 +50,8 @@ export default {
             ignoreFiles: false,
             allowedMimetypes: [],
             denyCharacterRegex: null,
-            omitsFilesOrDirectory: false
+            omitsFilesOrDirectory: false,
+            omitsDuplicateNames: false,
         };
     },
     computed: {
@@ -85,7 +92,9 @@ export default {
             return this.files.length > 0;
         },
         uploadedSize() {
-            return this.currentUploadedSize + this.finishedUploadedSize + this.finishedChunksSize;
+            return this.activeUploads.reduce(function (carry, upload) {
+                return carry + upload.uploadedSize;
+            }, this.finishedUploadedSize);
         },
         uploadedPercent() {
             return Math.round(this.uploadedSize / this.totalSizeToUpload * 100);
@@ -166,6 +175,7 @@ export default {
             // Replace spaces by underscores in file name due to error when uploading files >5GB. 
             // Also removes some other characters.
             // See: https://github.com/biigle/user-storage/issues/16.
+            let newNames = new Set();
             newFiles = newFiles.reduce((res, file) => {
                 let newName = this.removeInvalidCharacters(file.name);
                 let shouldRename = file.name !== newName;
@@ -176,7 +186,13 @@ export default {
                 let newNameIsValid = newFileName.length > 0 && newFileName.replaceAll("_", "").length > 0;
                 this.omitsFilesOrDirectory = this.omitsFilesOrDirectory || !newNameIsValid
 
-                if (newNameIsValid) {
+                // Different files can get the same name if characters are replaced. Only
+                // one of them could be stored.
+                let isDuplicate = newNames.has(newName);
+                this.omitsDuplicateNames = this.omitsDuplicateNames || isDuplicate;
+
+                if (newNameIsValid && !isDuplicate) {
+                    newNames.add(newName);
                     res.push(shouldRename ? new File([file], newName, { type: file.type }) : file);
                 }
                 return res;
@@ -363,13 +379,15 @@ export default {
 
             this.startLoading();
 
-            let files = reupload ? this.failedFiles : this.files;
+            // Don't use failedFiles because files may have been removed in the meantime.
+            let files = reupload ? this.getFailedFiles() : this.files;
 
             this.uploadAllFiles(files)
                 .then(this.maybeFinishSubmission)
                 .catch((e) => {
                     handleErrorResponse(e);
                     hasError = true;
+                    this.markUnsavedFilesAsFailed();
                 })
                 .finally(() => {
                     this.finishLoading();
@@ -382,42 +400,93 @@ export default {
         getFailedFiles() {
             return this.files.filter(f => f.file._status.failed);
         },
-        uploadAllFiles(files) {
+        markUnsavedFilesAsFailed() {
+            // If there are failed files, only these can be retried or ignored before the
+            // storage request is submitted. Include all other files that were not
+            // uploaded because of an error, as they would be silently skipped otherwise.
+            if (this.getFailedFiles().length > 0) {
+                this.files.filter(f => !f.file.saved)
+                    .forEach(f => f.file._status.failed = true);
+            }
+        },
+        async uploadAllFiles(files) {
             // Exclude files initialized from an unfinished request.
             let queue = files.filter(f => f.file.saved !== true);
-            let loadNextFile = () => {
-                if (queue.length === 0) {
-                    return Promise.resolve();
+            let promises = new Set();
+            let errors = [];
+
+            // Stop on the first error but wait for the active uploads to finish below.
+            while (queue.length > 0 && errors.length === 0) {
+                if (!this.canStartUpload(queue[0])) {
+                    await Promise.race(promises);
+                    continue;
                 }
 
+                // This can also be reset to null by a failed chunked upload.
                 if (this.storageRequest === null) {
-                    return StorageRequestApi.save()
-                        .then((res) => { this.storageRequest = res.body })
-                        .then(() => this.uploadFile(queue.shift()).then(loadNextFile));
+                    let response = await StorageRequestApi.save();
+                    this.storageRequest = response.body;
                 }
-                return this.uploadFile(queue.shift()).then(loadNextFile);
-            };
 
-            return loadNextFile();
+                let promise = this.uploadFile(queue.shift())
+                    .catch((e) => errors.push(e))
+                    .finally(() => promises.delete(promise));
+                promises.add(promise);
+            }
+
+            await Promise.all(promises);
+
+            if (errors.length > 0) {
+                throw errors[0];
+            }
+        },
+        canStartUpload(file) {
+            if (this.activeUploads.length === 0) {
+                return true;
+            }
+
+            // Chunked files are always uploaded on their own because the whole storage
+            // request may be deleted if a chunk fails.
+            if (this.isChunked(file) || this.activeUploads.some(u => u.chunked)) {
+                return false;
+            }
+
+            let activeSize = this.computeTotalSize(this.activeUploads);
+
+            return this.activeUploads.length < MAX_CONCURRENT_UPLOADS
+                && activeSize + file.file.size <= MAX_CONCURRENT_UPLOAD_SIZE;
+        },
+        isChunked(file) {
+            return file.file.size > this.chunkSize;
         },
         resetSizes(){
-            this.currentUploadedSize = 0;
-            this.finishedChunksSize = 0;
+            this.activeUploads = [];
             this.finishedUploadedSize = 0;
         },
         uploadFile(file) {
-            this.currentUploadedSize = 0;
+            let upload = reactive({
+                size: file.file.size,
+                chunked: this.isChunked(file),
+                uploadedSize: 0,
+            });
+            this.activeUploads.push(upload);
+
+            let updateUploadedSize = (size) => {
+                upload.uploadedSize = size;
+            };
 
             let updateFinishedSize = () => {
-                this.currentUploadedSize = 0;
-                this.finishedChunksSize = 0;
                 this.finishedUploadedSize += file.file.size;
+            };
+
+            let removeUpload = () => {
+                this.activeUploads = this.activeUploads.filter(u => u !== upload);
             };
 
             let handleFailedFile = (e) => {
                 // Do not add duplicated files to failed files,
                 // because they cannot be uploaded.
-                if (e.body.errors && e.body.errors['file_duplicated']) {
+                if (e.body?.errors?.['file_duplicated']) {
                     file.file.saved = true;
                     file.file._status.info = true;
                     this.nbrDuplicatedFiles += 1;
@@ -431,7 +500,7 @@ export default {
 
                 // Also catch the chunk index error,
                 // as it is caused by the race between the save and delete requests.
-                if (e.status === 500 || e.body.errors['chunk_index']) {
+                if (e.status === 500 || e.body?.errors?.['chunk_index']) {
                     file.file.saved = false;
                     file.file._status.failed = true;
                     return;
@@ -440,31 +509,33 @@ export default {
                 throw e;
             };
 
-            if (file.file.size > this.chunkSize) {
-                return this.uploadChunkedFile(file)
+            let promise;
+            if (upload.chunked) {
+                promise = this.uploadChunkedFile(file, updateUploadedSize)
                     .then(() => {
                         if (file.file._status.failed) {
                             file.file._status.failed = false;
                         }
-                    }, handleFailedFile)
-                    .then(updateFinishedSize);
+                    }, handleFailedFile);
+            } else {
+                promise = this.uploadBlob(file.file, file.prefix, updateUploadedSize)
+                    .then(function (response) {
+                        // Set saved to handle these files and directories differently when
+                        // they should be deleted.
+                        file.file.saved = true;
+                        file.file.id = response.body.id;
+
+                        if (file.file._status.failed) {
+                            file.file._status.failed = false;
+                        }
+                    }, handleFailedFile);
             }
 
-            return this.uploadBlob(file.file, file.prefix)
-                .then(function (response) {
-                    // Set saved to handle these files and directories differently when
-                    // they should be deleted.
-                    file.file.saved = true;
-                    file.file.id = response.body.id;
-
-                    if (file.file._status.failed) {
-                        file.file._status.failed = false;
-                    }
-                }, handleFailedFile)
-                .then(updateFinishedSize);
+            return promise
+                .then(updateFinishedSize)
+                .finally(removeUpload);
         },
-        uploadChunkedFile(file) {
-            this.finishedChunksSize = 0;
+        uploadChunkedFile(file, onProgress) {
             let prefix = file.prefix;
             file = file.file;
 
@@ -483,16 +554,14 @@ export default {
                 });
                 let retryCount = 0;
                 let retryChunk = file._status.failed ? 1 : 0;
+                let finishedChunksSize = start;
+                let onChunkProgress = (size) => onProgress(finishedChunksSize + size);
 
-                let promise = this.uploadBlob(chunk, prefix, chunkIndex, totalChunks, retryCount, retryChunk);
+                let promise = this.uploadBlob(chunk, prefix, onChunkProgress, chunkIndex, totalChunks, retryCount, retryChunk);
                 start = end;
                 chunkIndex += 1;
 
-                promise = promise.then((res) => {
-                    this.finishedChunksSize += chunk.size;
-                    return res;
-                })
-                .catch((e) => {
+                promise = promise.catch((e) => {
                     // Delete the whole file if any chunk upload fails. The file is
                     // retried again next time. There is no easy way to resume a
                     // chunked file that partly failed during upload.
@@ -539,7 +608,7 @@ export default {
                 })
                 .then(() => uploadNextChunk(true));
         },
-        uploadBlob(blob, prefix, chunkIndex, totalChunks, retryCount, retryChunk = 0) {
+        uploadBlob(blob, prefix, onProgress, chunkIndex, totalChunks, retryCount, retryChunk = 0) {
             retryCount = retryCount || 1;
 
             let data = new FormData();
@@ -557,7 +626,11 @@ export default {
             // Don't use the API resource object because it does not allow tracking of
             // the upload progress.
             return Http.post(url, data, {
-                    uploadProgress: this.updateCurrentUploadedSize
+                    uploadProgress: (event) => {
+                        if (event.lengthComputable) {
+                            onProgress(event.loaded);
+                        }
+                    },
                 })
                 .catch((e) => {
                     // Try uploading again on server error until number of retries is
@@ -567,16 +640,11 @@ export default {
                         // short moments of unavailability.
                         retryChunk = 1;
                         return new Promise((resolve) => {
-                            setTimeout(() => resolve(this.uploadBlob(blob, prefix, chunkIndex, totalChunks, retryCount + 1, retryChunk)), 5000);
+                            setTimeout(() => resolve(this.uploadBlob(blob, prefix, onProgress, chunkIndex, totalChunks, retryCount + 1, retryChunk)), 5000);
                         });
                     }
                     throw e;
                 });
-        },
-        updateCurrentUploadedSize(event) {
-            if (event.lengthComputable) {
-                this.currentUploadedSize = event.loaded;
-            }
         },
         maybeFinishSubmission() {
             if (!this.ignoreFiles && (this.files.filter(f => f.file._status.failed).length > 0) || this.noFilesUploaded) {
